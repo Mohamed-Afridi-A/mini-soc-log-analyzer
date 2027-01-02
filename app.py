@@ -1,91 +1,148 @@
 import streamlit as st
-from collections import Counter
-from analyzer import parse_logs, parse_log_lines
-import csv
-import io
+import pandas as pd
+import plotly.express as px
+from analyzer import analyze_logs
 
-st.set_page_config(page_title="Mini SOC Dashboard", page_icon="🛡️", layout="wide")
+st.set_page_config(
+    page_title="Mini SOC Log Analyzer",
+    page_icon="🛡️",
+    layout="wide"
+)
 
 st.title("🛡️ Mini SOC Log Analyzer & Alert Dashboard")
-st.caption("Real-time SSH Authentication Log Analysis & Threat Detection")
+st.caption("Supports both Linux SSH auth logs and Wi-Fi/Router MAC logs.")
 
-# Sidebar File Upload
-st.sidebar.header("📂 Log Source")
-uploaded_file = st.sidebar.file_uploader("Upload SSH auth log (.log / .txt)", type=["log", "txt"])
+# --- Sidebar Controls ---
+st.sidebar.header("Upload & Filters")
+uploaded_file = st.sidebar.file_uploader(
+    "Upload a log file (.log or .txt)",
+    type=["log", "txt"]
+)
 
 if uploaded_file is not None:
-    lines = uploaded_file.read().decode("utf-8", errors="ignore").splitlines()
-    events, alerts = parse_log_lines(lines)
-    st.sidebar.success(f"Analyzing: {uploaded_file.name}")
+    log_text = uploaded_file.read().decode("utf-8", errors="ignore")
 else:
-    events, alerts = parse_logs("sample_auth.log")
-    st.sidebar.info("Using default: sample_auth.log")
+    st.info("Upload a `.log` or `.txt` file from the sidebar to start analyzing.")
+    st.stop()
 
-# Top Metrics
+# Run multi-format analyzer
+events_df, alerts_df = analyze_logs(log_text)
+
+if events_df.empty and alerts_df.empty:
+    st.warning("No matching SSH or Wi-Fi log entries found in the uploaded file.")
+    st.stop()
+
+# Source filter
+available_sources = sorted(events_df["source"].unique().tolist()) if not events_df.empty else []
+source_options = ["All"] + available_sources
+selected_source = st.sidebar.selectbox("Filter by Log Source", source_options)
+
+# Severity filter
+available_severities = (
+    sorted(alerts_df["severity"].unique().tolist())
+    if not alerts_df.empty else []
+)
+selected_severities = st.sidebar.multiselect(
+    "Filter by Alert Severity",
+    options=available_severities,
+    default=available_severities
+)
+
+# Apply filters
+filtered_events = events_df.copy()
+filtered_alerts = alerts_df.copy()
+
+if selected_source != "All":
+    if not filtered_events.empty:
+        filtered_events = filtered_events[filtered_events["source"] == selected_source]
+    if not filtered_alerts.empty:
+        filtered_alerts = filtered_alerts[filtered_alerts["source"] == selected_source]
+
+if not filtered_alerts.empty and selected_severities:
+    filtered_alerts = filtered_alerts[filtered_alerts["severity"].isin(selected_severities)]
+elif not filtered_alerts.empty and not selected_severities:
+    filtered_alerts = filtered_alerts.iloc[0:0]
+
+# --- KPI Metrics ---
 col1, col2, col3, col4 = st.columns(4)
-col1.metric("Total Events Parsed", len(events))
-col2.metric("Total Security Alerts", len(alerts))
-col3.metric("Critical Threats", sum(1 for a in alerts if a["severity"] == "CRITICAL"))
-col4.metric("Failed Logins", sum(1 for e in events if e["status"] == "FAILED"))
+col1.metric("Total Events", len(filtered_events))
+col2.metric("Total Alerts", len(filtered_alerts))
+
+high_crit_count = 0
+if not filtered_alerts.empty:
+    high_crit_count = filtered_alerts["severity"].isin(["CRITICAL", "HIGH"]).sum()
+col3.metric("Critical / High Alerts", int(high_crit_count))
+col4.metric("Active Sources", len(available_sources))
 
 st.divider()
 
-# Simple Fast Breakdown
-chart_col1, chart_col2 = st.columns(2)
+# --- Alerts Section ---
+st.subheader("🚨 Detected Alerts")
+if not filtered_alerts.empty:
+    col_table, col_chart = st.columns([3, 2])
+    with col_table:
+        st.dataframe(filtered_alerts, use_container_width=True, hide_index=True)
 
-with chart_col1:
-    st.subheader("Alerts by Severity")
-    sev_counts = Counter(a["severity"] for a in alerts)
-    if sev_counts:
-        for sev, count in sev_counts.items():
-            st.write(f"**{sev}**: {count}")
-            st.progress(count / len(alerts))
-    else:
-        st.info("No alerts detected.")
-
-with chart_col2:
-    st.subheader("Login Events by Status")
-    stat_counts = Counter(e["status"] for e in events)
-    if stat_counts:
-        for stat, count in stat_counts.items():
-            st.write(f"**{stat}**: {count}")
-            st.progress(count / len(events))
-    else:
-        st.info("No events parsed.")
-
-st.divider()
-
-# Top Attacker IPs
-st.subheader("🎯 Top Attacker IPs (Failed Logins)")
-failed_ips = Counter(e["ip"] for e in events if e["status"] == "FAILED")
-if failed_ips:
-    st.table([{"IP Address": ip, "Failed Attempts": count} for ip, count in failed_ips.most_common(5)])
+    with col_chart:
+        chart_data = (
+            filtered_alerts.groupby(["source", "severity"])
+            .size()
+            .reset_index(name="count")
+        )
+        fig = px.bar(
+            chart_data,
+            x="source",
+            y="count",
+            color="severity",
+            barmode="group",
+            title="Alerts by Source & Severity",
+            color_discrete_map={
+                "CRITICAL": "#FF4B4B",
+                "HIGH": "#FF8C00",
+                "MEDIUM": "#FFD700",
+                "LOW": "#4DA6FF"
+            }
+        )
+        st.plotly_chart(fig, use_container_width=True)
 else:
-    st.info("No failed login IPs found.")
+    st.success("No alerts match the current filter selection.")
+# --- Wi-Fi User Connection / Disconnection Summary ---
+if not filtered_events.empty:
+    wifi_events = filtered_events[filtered_events["source"] == "Wi-Fi"].copy()
+    if not wifi_events.empty:
+        st.subheader("📶 Wi-Fi Device Activity (Connect / Disconnect Count)")
 
-st.divider()
+        # Categorize each event as Connect or Disconnect
+        wifi_events["status"] = wifi_events["event"].apply(
+            lambda x: "Connected" if ("Add" in x or "Associated" in x) else "Disconnected"
+        )
 
-# Alerts Table + CSV Download Button
-st.subheader("🚨 Security Alerts")
-if alerts:
-    st.table(alerts)
+        # Group by MAC address (entity) and count
+        summary_df = (
+            wifi_events.groupby(["entity", "status"])
+            .size()
+            .unstack(fill_value=0)
+            .reset_index()
+        )
 
-    output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=["severity", "type", "ip", "time", "details"])
-    writer.writeheader()
-    writer.writerows(alerts)
+        # Ensure both columns always exist even if one type isn't in the log
+        for col in ["Connected", "Disconnected"]:
+            if col not in summary_df.columns:
+                summary_df[col] = 0
 
-    st.download_button(
-        label="📥 Export Alerts as CSV",
-        data=output.getvalue(),
-        file_name="soc_security_alerts.csv",
-        mime="text/csv"
-    )
+        summary_df["Total Events"] = summary_df["Connected"] + summary_df["Disconnected"]
+        summary_df = summary_df.rename(columns={"entity": "MAC Address"})
+        summary_df = summary_df[["MAC Address", "Connected", "Disconnected", "Total Events"]]
+        summary_df = summary_df.sort_values(by="Total Events", ascending=False)
+
+        st.dataframe(summary_df, use_container_width=True, hide_index=True)
+# --- Parsed Events Table ---
+st.subheader("📄 Parsed Log Events")
+if not filtered_events.empty:
+    st.dataframe(filtered_events, use_container_width=True, hide_index=True)
 else:
-    st.info("No suspicious activity found in this log.")
+    st.write("No events match the selected source filter.")
 
-with st.expander("View All Parsed Log Events"):
-    if events:
-        st.table(events)
-    else:
-        st.info("No valid SSH login events found.")
+# --- Raw Log Preview ---
+with st.expander("View Raw Uploaded Log"):
+    st.code(log_text, language="text")

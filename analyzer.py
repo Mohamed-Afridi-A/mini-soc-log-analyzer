@@ -1,100 +1,120 @@
 import re
 from collections import defaultdict
+import pandas as pd
 
-LOG_FILE = "sample_auth.log"
+# Regex patterns
+SSH_FAILED_RE = re.compile(r"Failed password for (?:invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)")
+SSH_INVALID_RE = re.compile(r"Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)")
+SSH_ACCEPTED_RE = re.compile(r"Accepted \S+ for (\S+) from (\d+\.\d+\.\d+\.\d+)")
+WIFI_EVENT_RE = re.compile(
+    r"(Del Client|Add Client|Associated|Disassociated)\s*:\s*MAC\s*:\s*([0-9A-Fa-f:]{17})",
+    re.IGNORECASE,
+)
 
-def parse_log_lines(lines):
+
+def analyze_logs(log_text: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Analyzes both Linux SSH auth logs and Wi-Fi/Router MAC logs.
+    Returns (events_df, alerts_df).
+    """
     events = []
     alerts = []
-    failed_attempts = defaultdict(list)
 
-    failed_pattern = re.compile(
-        r"^(?P<time>\w+\s+\d+\s+\d+:\d+:\d+).*Failed password for (?:invalid user )?(?P<user>\S+) from (?P<ip>\d+\.\d+\.\d+\.\d+)"
-    )
-    accepted_pattern = re.compile(
-        r"^(?P<time>\w+\s+\d+\s+\d+:\d+:\d+).*Accepted (?:password|publickey) for (?P<user>\S+) from (?P<ip>\d+\.\d+\.\d+\.\d+)"
-    )
+    ssh_failed_counts = defaultdict(int)
+    wifi_del_counts = defaultdict(int)
 
-    for line in lines:
-        line = line.strip()
+    for line_no, raw_line in enumerate(log_text.splitlines(), start=1):
+        line = raw_line.strip()
         if not line:
             continue
 
-        # 1. Check failed logins
-        fail_match = failed_pattern.search(line)
-        if fail_match:
-            time = fail_match.group("time")
-            user = fail_match.group("user")
-            ip = fail_match.group("ip")
-            is_invalid = "invalid user" in line
-
+        # --- 1. Linux SSH Log Checks ---
+        if m := SSH_FAILED_RE.search(line):
+            user, ip = m.groups()
+            ssh_failed_counts[ip] += 1
             events.append({
-                "time": time,
-                "status": "FAILED",
-                "user": user,
-                "ip": ip,
-                "raw": line
+                "line": line_no, "source": "SSH", "event": "Failed Password",
+                "entity": f"{user} ({ip})", "raw": line
             })
-
-            failed_attempts[ip].append(user)
-
-            if is_invalid:
-                alerts.append({
-                    "severity": "MEDIUM",
-                    "type": "Invalid User Probe",
-                    "ip": ip,
-                    "time": time,
-                    "details": f"Attempted login with non-existent user '{user}'"
-                })
             continue
 
-        # 2. Check accepted logins
-        acc_match = accepted_pattern.search(line)
-        if acc_match:
-            time = acc_match.group("time")
-            user = acc_match.group("user")
-            ip = acc_match.group("ip")
-
+        if m := SSH_INVALID_RE.search(line):
+            user, ip = m.groups()
             events.append({
-                "time": time,
-                "status": "ACCEPTED",
-                "user": user,
-                "ip": ip,
-                "raw": line
+                "line": line_no, "source": "SSH", "event": "Invalid User",
+                "entity": f"{user} ({ip})", "raw": line
             })
+            alerts.append({
+                "severity": "MEDIUM",
+                "source": "SSH",
+                "type": "Invalid User Probe",
+                "entity": ip,
+                "details": f"Attempted login with invalid user '{user}'."
+            })
+            continue
 
+        if m := SSH_ACCEPTED_RE.search(line):
+            user, ip = m.groups()
+            events.append({
+                "line": line_no, "source": "SSH", "event": "Accepted Login",
+                "entity": f"{user} ({ip})", "raw": line
+            })
             if user == "root":
                 alerts.append({
                     "severity": "HIGH",
+                    "source": "SSH",
                     "type": "Root Login Success",
-                    "ip": ip,
-                    "time": time,
-                    "details": f"Successful privileged login as 'root' from {ip}"
+                    "entity": ip,
+                    "details": f"Direct root login accepted from {ip}."
                 })
+            continue
 
-    # 3. Brute-Force Detection (3 or more failed attempts from same IP)
-    for ip, users in failed_attempts.items():
-        if len(users) >= 3:
-            alerts.append({
-                "severity": "CRITICAL",
-                "type": "SSH Brute-Force",
-                "ip": ip,
-                "time": "Multiple",
-                "details": f"{len(users)} failed login attempts (users: {', '.join(set(users))})"
+        # --- 2. Wi-Fi / Router Log Checks ---
+        if m := WIFI_EVENT_RE.search(line):
+            action, mac = m.group(1).title(), m.group(2).upper()
+            events.append({
+                "line": line_no, "source": "Wi-Fi", "event": action,
+                "entity": mac, "raw": line
             })
 
-    return events, alerts
+            if "Del Client" in action or "Disassociated" in action:
+                wifi_del_counts[mac] += 1
+            elif "Add Client" in action or "Associated" in action:
+                alerts.append({
+                    "severity": "MEDIUM",
+                    "source": "Wi-Fi",
+                    "type": "New Device Connected",
+                    "entity": mac,
+                    "details": f"Device {mac} connected ({action}). Verify if authorized."
+                })
 
+    # --- 3. Aggregated / Threshold Alerts ---
+    for ip, count in ssh_failed_counts.items():
+        if count >= 3:
+            alerts.append({
+                "severity": "CRITICAL",
+                "source": "SSH",
+                "type": "SSH Brute Force",
+                "entity": ip,
+                "details": f"{count} failed SSH login attempts from {ip}."
+            })
 
-def parse_logs(file_path=LOG_FILE):
-    with open(file_path, "r") as f:
-        return parse_log_lines(f)
+    for mac, count in wifi_del_counts.items():
+        if count >= 3:
+            alerts.append({
+                "severity": "HIGH",
+                "source": "Wi-Fi",
+                "type": "Frequent Disconnect / Deauth",
+                "entity": mac,
+                "details": f"Device {mac} disconnected {count} times. Possible deauth or weak signal."
+            })
+        else:
+            alerts.append({
+                "severity": "LOW",
+                "source": "Wi-Fi",
+                "type": "Client Disconnected",
+                "entity": mac,
+                "details": f"Device {mac} disconnected {count} time(s)."
+            })
 
-
-if __name__ == "__main__":
-    events, alerts = parse_logs()
-    print(f"Total Events Parsed: {len(events)}")
-    print(f"Total Alerts Generated: {len(alerts)}\n")
-    print("=== SECURITY ALERTS ===")
-    for alert in alerts:
-        print(f"[{alert['severity']}] {alert['type']} | IP: {alert['ip']} | {alert['details']}")
+    return pd.DataFrame(events), pd.DataFrame(alerts)
